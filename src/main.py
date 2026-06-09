@@ -13,7 +13,7 @@ from .simulator import generate_open_periods, _normalize_group_snapshot
 
 
 def build_engine():
-    engine = create_engine(settings.db_url, future=True)
+    engine = create_engine(settings.db_url, future=True, pool_pre_ping=True)
     Base.metadata.create_all(engine)
     # Idempotent column migration for existing schemas
     with engine.connect() as conn:
