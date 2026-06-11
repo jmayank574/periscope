@@ -24,6 +24,21 @@ def build_engine():
         conn.execute(text(
             "ALTER TABLE risk_flag ADD COLUMN IF NOT EXISTS draft_text TEXT"
         ))
+        conn.execute(text(
+            "ALTER TABLE agency ADD COLUMN IF NOT EXISTS ccn VARCHAR(10)"
+        ))
+        conn.execute(text(
+            "ALTER TABLE agency ADD COLUMN IF NOT EXISTS state VARCHAR(4)"
+        ))
+        conn.execute(text(
+            "ALTER TABLE risk_flag ADD COLUMN IF NOT EXISTS status VARCHAR(20) NOT NULL DEFAULT 'open'"
+        ))
+        conn.execute(text(
+            "ALTER TABLE risk_flag ADD COLUMN IF NOT EXISTS resolved_at TIMESTAMP"
+        ))
+        conn.execute(text(
+            "ALTER TABLE risk_flag ADD COLUMN IF NOT EXISTS resolution_note TEXT"
+        ))
         conn.commit()
     return engine
 
@@ -34,6 +49,7 @@ def persist_snapshot(engine, snapshot: dict, periods: list[dict], _risk_summary:
     with SessionLocal() as session:
         agency = session.query(Agency).filter_by(selector=snapshot['provider_selector']).first()
 
+        display_name = snapshot.get('provider_name') or snapshot['provider_selector']
         if agency:
             # Delete in FK dependency order using raw SQL — no object loading, no cascade issues
             session.execute(
@@ -43,6 +59,9 @@ def persist_snapshot(engine, snapshot: dict, periods: list[dict], _risk_summary:
             )
             session.execute(text("DELETE FROM period WHERE agency_id = :aid"), {"aid": agency.id})
             session.execute(text("DELETE FROM case_mix_group WHERE agency_id = :aid"), {"aid": agency.id})
+            agency.name = display_name
+            agency.ccn = snapshot.get('ccn') or None
+            agency.state = snapshot.get('state') or None
             agency.total_episodes = totals['total_episodes']
             agency.lupa_episodes = totals['lupa_episodes']
             agency.lupa_rate = totals['lupa_rate']
@@ -50,8 +69,10 @@ def persist_snapshot(engine, snapshot: dict, periods: list[dict], _risk_summary:
             agency.total_dollar_exposure = totals['total_payment']
         else:
             agency = Agency(
-                name=snapshot['provider_selector'],
+                name=display_name,
                 selector=snapshot['provider_selector'],
+                ccn=snapshot.get('ccn') or None,
+                state=snapshot.get('state') or None,
                 total_episodes=totals['total_episodes'],
                 lupa_episodes=totals['lupa_episodes'],
                 lupa_rate=totals['lupa_rate'],
@@ -171,13 +192,66 @@ def render_report(snapshot: dict, periods: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _seed_one(engine, client: CMSClient, selector: str, periods_override: int | None = None) -> None:
+    snapshot = client.fetch_snapshot(selector)
+    raw_groups = [g.__dict__ for g in snapshot.case_mix_groups]
+    total_payment = snapshot.avg_payment * snapshot.total_episodes
+    non_lupa_eps  = snapshot.total_episodes - snapshot.lupa_episodes
+    non_lupa_avg  = total_payment / max(1, non_lupa_eps)
+    lupa_dollar_exposure = snapshot.lupa_episodes * (non_lupa_avg - settings.est_lupa_payment)
+    agency_totals = {
+        'total_episodes': snapshot.total_episodes,
+        'lupa_episodes': snapshot.lupa_episodes,
+        'lupa_rate': snapshot.lupa_rate,
+        'avg_payment': snapshot.avg_payment,
+        'total_payment': total_payment,
+        'non_lupa_avg': non_lupa_avg,
+        'lupa_dollar_exposure': lupa_dollar_exposure,
+        'group_count': len(raw_groups),
+    }
+    normalized_groups = [_normalize_group_snapshot(g) for g in raw_groups[:20]]
+    report_context = {
+        'provider_selector': snapshot.provider_selector,
+        'provider_name': snapshot.provider_name,
+        'ccn': snapshot.ccn,
+        'state': snapshot.state,
+        'agency_totals': agency_totals,
+        'case_mix_groups': normalized_groups,
+    }
+    periods = [p.__dict__ for p in generate_open_periods(report_context, count=periods_override)]
+    case_mix_map = {g['code']: g for g in normalized_groups}
+    for period in periods:
+        group = case_mix_map.get(period['case_mix_group_code'], {})
+        period['risk_flags'] = [f.to_dict() for f in score_period(period, group)]
+    persist_snapshot(engine, report_context, periods, [])
+    flagged = sum(1 for p in periods if p['risk_flags'])
+    total_risk = sum(f['dollars_at_risk'] for p in periods for f in p['risk_flags'])
+    print(f"  {snapshot.provider_name or selector} ({snapshot.state}) — "
+          f"{len(periods)} periods, {flagged} flagged, ${total_risk:,.0f} at risk")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description='Periscope Phase 1 revenue-at-risk CLI')
     parser.add_argument('--agency-ccn', dest='agency_ccn')
     parser.add_argument('--agency-name', dest='agency_name')
     parser.add_argument('--state', dest='state')
     parser.add_argument('--snapshot-only', dest='snapshot_only', action='store_true')
+    parser.add_argument('--top', dest='top', type=int, default=0,
+                        help='Seed the top N agencies by Medicare episode volume')
+    parser.add_argument('--periods-per-agency', dest='periods_per_agency', type=int, default=None)
     args = parser.parse_args()
+
+    client = CMSClient()
+    engine = build_engine()
+
+    if args.top:
+        print(f"Fetching top {args.top} agencies from CMS...")
+        snapshots = client.fetch_top_agencies(n=args.top)
+        print(f"Seeding {len(snapshots)} agencies:")
+        for snap in snapshots:
+            _seed_one(engine, client, snap.provider_selector, periods_override=args.periods_per_agency)
+        print("Done.")
+        return
 
     selector = settings.agency_selector
     if args.agency_ccn:
@@ -187,55 +261,21 @@ def main() -> None:
     elif args.state:
         selector = f'STATE:{args.state}'
 
-    client = CMSClient()
     snapshot = client.fetch_snapshot(selector)
 
-    raw_groups = [g.__dict__ for g in snapshot.case_mix_groups]
-
-    # Headline figures come from the single provider-level CMS row — exact, not the group sum.
-    # avg_payment = TOT_MDCR_PYMT / TOT_EPSD at fetch time, so we reconstruct the total payment here.
-    total_payment = snapshot.avg_payment * snapshot.total_episodes           # = TOT_MDCR_PYMT
-    non_lupa_eps  = snapshot.total_episodes - snapshot.lupa_episodes
-    non_lupa_avg  = total_payment / max(1, non_lupa_eps)                    # avg full-payment per non-LUPA period
-    lupa_dollar_exposure = snapshot.lupa_episodes * (non_lupa_avg - settings.est_lupa_payment)
-
-    agency_totals = {
-        'total_episodes':      snapshot.total_episodes,
-        'lupa_episodes':       snapshot.lupa_episodes,
-        'lupa_rate':           snapshot.lupa_rate,
-        'avg_payment':         snapshot.avg_payment,
-        'total_payment':       total_payment,
-        'non_lupa_avg':        non_lupa_avg,
-        'lupa_dollar_exposure': lupa_dollar_exposure,
-        'group_count':         len(raw_groups),
-    }
-
     if args.snapshot_only:
+        total_payment = snapshot.avg_payment * snapshot.total_episodes
+        non_lupa_eps = snapshot.total_episodes - snapshot.lupa_episodes
+        non_lupa_avg = total_payment / max(1, non_lupa_eps)
+        lupa_exposure = snapshot.lupa_episodes * (non_lupa_avg - settings.est_lupa_payment)
         print(f"Selector:           {selector}")
-        print(f"Total periods (CMS): {agency_totals['total_episodes']:,}")
-        print(f"LUPA rate:           {agency_totals['lupa_rate']:.2%}  (period-level, CY2023)")
-        print(f"Total payment:       ${agency_totals['total_payment']:,.0f}")
-        print(f"LUPA exposure:       ${agency_totals['lupa_dollar_exposure']:,.0f}")
+        print(f"Total periods (CMS): {snapshot.total_episodes:,}")
+        print(f"LUPA rate:           {snapshot.lupa_rate:.2%}  (period-level, CY2023)")
+        print(f"Total payment:       ${total_payment:,.0f}")
+        print(f"LUPA exposure:       ${lupa_exposure:,.0f}")
         return
 
-    # Truncate to top 20 for simulation sampling pool and DB storage
-    normalized_groups = [_normalize_group_snapshot(g) for g in raw_groups[:20]]
-
-    report_context = {
-        'provider_selector': snapshot.provider_selector,
-        'agency_totals': agency_totals,
-        'case_mix_groups': normalized_groups,
-    }
-
-    periods = [p.__dict__ for p in generate_open_periods(report_context)]
-    case_mix_map = {g['code']: g for g in normalized_groups}
-    for period in periods:
-        group = case_mix_map.get(period['case_mix_group_code'], {})
-        period['risk_flags'] = [f.to_dict() for f in score_period(period, group)]
-
-    engine = build_engine()
-    persist_snapshot(engine, report_context, periods, [])
-    print(render_report(report_context, periods))
+    _seed_one(engine, client, selector, periods_override=args.periods_per_agency)
 
 
 if __name__ == '__main__':

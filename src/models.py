@@ -1,5 +1,6 @@
 from enum import Enum
-from sqlalchemy import Boolean, Column, Date, Enum as SQLAEnum, ForeignKey, Integer, Numeric, String, Text
+from datetime import datetime
+from sqlalchemy import Boolean, Column, Date, DateTime, Enum as SQLAEnum, ForeignKey, Integer, Numeric, String, Text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -23,6 +24,8 @@ class Agency(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     name: Mapped[str] = mapped_column(String(256), nullable=False)
     selector: Mapped[str] = mapped_column(String(128), unique=True, nullable=False)
+    ccn: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    state: Mapped[str | None] = mapped_column(String(4), nullable=True)
     total_episodes: Mapped[int] = mapped_column(Integer, nullable=False)
     lupa_episodes: Mapped[int] = mapped_column(Integer, nullable=False)
     lupa_rate: Mapped[float] = mapped_column(Numeric(7, 4), nullable=False)
@@ -88,5 +91,8 @@ class RiskFlag(Base):
     days_remaining: Mapped[int | None] = mapped_column(Integer, nullable=True)
     recommended_action: Mapped[str] = mapped_column(Text, nullable=False)
     draft_text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, server_default='open')
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    resolution_note: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     period = relationship('Period', back_populates='risk_flags')

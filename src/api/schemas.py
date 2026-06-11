@@ -1,5 +1,5 @@
 from __future__ import annotations
-from datetime import date
+from datetime import date, datetime
 from pydantic import BaseModel
 
 
@@ -15,11 +15,33 @@ class RiskFlagResponse(BaseModel):
     days_remaining: int | None
     recommended_action: str
     draft_text: str | None
+    status: str = 'open'
+    resolved_at: datetime | None = None
+    resolution_note: str | None = None
+
+
+class FlagUpdateRequest(BaseModel):
+    status: str
+    resolution_note: str | None = None
+
+
+class AgencyResponse(BaseModel):
+    id: int
+    name: str
+    ccn: str | None
+    state: str | None
+    total_episodes: int
+    lupa_episodes: int
+    lupa_rate: float
+    avg_payment: float
+    total_dollar_exposure: float
 
 
 class PeriodSummary(BaseModel):
     id: int
     patient_id: str
+    agency_id: int
+    agency_name: str
     case_mix_group_code: str
     period_start: date
     period_end: date
@@ -52,6 +74,39 @@ class PeriodDetail(BaseModel):
 class DraftActionItem(BaseModel):
     flag_type: str
     draft_text: str
+
+
+class AgencySearchResult(BaseModel):
+    ccn: str
+    name: str
+    state: str
+    total_episodes: int
+    lupa_rate: float
+    avg_payment: float
+    already_onboarded: bool
+
+
+class OnboardRequest(BaseModel):
+    ccn: str
+    periods_count: int = 7
+
+
+class FlagTypeBreakdown(BaseModel):
+    type: str
+    open_count: int
+    resolved_count: int
+    dollars_open: float
+    dollars_recovered: float
+
+
+class MetricsResponse(BaseModel):
+    total_at_risk_dollars: float
+    total_recovered_dollars: float
+    flags_open: int
+    flags_in_progress: int
+    flags_resolved: int
+    resolved_this_week: int
+    by_type: list[FlagTypeBreakdown]
 
 
 class IntakeParseRequest(BaseModel):

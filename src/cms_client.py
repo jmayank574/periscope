@@ -1,6 +1,7 @@
 from __future__ import annotations
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -26,18 +27,34 @@ class AgencySnapshot:
     avg_payment: float
     case_mix_groups: List[CaseMixGroupSnapshot]
     snapshot_time: str
+    provider_name: str = ''
+    ccn: str = ''
+    state: str = ''
+
+
+# The CMS data-api/v1/dataset endpoint ignores all query parameters (filters,
+# $where, $order, $limit, $offset) and returns the full dataset (~6500 rows).
+# All filtering is done in Python against a locally-cached copy.
+_CATEGORY_NATION   = 'NATION'
+_CATEGORY_STATE    = 'STATE'
+_CATEGORY_PROVIDER = 'PROVIDER'
 
 
 class CMSClient:
     def __init__(self, snapshot_path: Path = settings.cms_snapshot_path):
         self.snapshot_path = snapshot_path
         self._metadata: Optional[List[Dict[str, Any]]] = None
-        self._client = httpx.Client(timeout=30.0)
+        self._client = httpx.Client(timeout=60.0)
+        self._provider_summary_rows: Optional[List[Dict[str, Any]]] = None
+        self._national_cmgs: Optional[List[CaseMixGroupSnapshot]] = None
+
+    # ------------------------------------------------------------------
+    # Metadata helpers
+    # ------------------------------------------------------------------
 
     def _load_metadata(self) -> List[Dict[str, Any]]:
         if self._metadata is not None:
             return self._metadata
-
         resp = self._client.get(settings.cms_metadata_url)
         resp.raise_for_status()
         data = resp.json()
@@ -46,191 +63,276 @@ class CMSClient:
 
     def _find_dataset_record(self, title_contains: str) -> Dict[str, Any]:
         catalog = self._load_metadata()
-        matches = [entry for entry in catalog if title_contains.lower() in entry.get('title', '').lower()]
+        matches = [e for e in catalog if title_contains.lower() in e.get('title', '').lower()]
         if not matches:
-            raise ValueError(f'CMS metadata did not contain a dataset matching title: {title_contains}')
+            raise ValueError(f'CMS metadata: no dataset matching "{title_contains}"')
         return matches[0]
 
     def _get_api_url(self, record: Dict[str, Any]) -> str:
-        for distribution in record.get('distribution', []):
-            if distribution.get('format', '').upper() == 'API' and distribution.get('accessURL'):
-                return distribution['accessURL']
-        raise ValueError('Unable to locate API accessURL for dataset record')
+        for dist in record.get('distribution', []):
+            if dist.get('format', '').upper() == 'API' and dist.get('accessURL'):
+                return dist['accessURL']
+        raise ValueError('No API accessURL in dataset record')
 
-    def _get_sample_row(self, api_url: str) -> Dict[str, Any]:
-        resp = self._client.get(api_url, params={'$limit': 1})
-        resp.raise_for_status()
-        rows = resp.json()
-        if not rows:
-            raise ValueError(f'No sample row returned from {api_url}')
-        return rows[0]
+    # ------------------------------------------------------------------
+    # Field-name detection (dataset schema can change between CY releases)
+    # ------------------------------------------------------------------
 
     def _choose_field(self, row: Dict[str, Any], include: Sequence[str], exclude: Sequence[str] = ()) -> str | None:
-        upper = {key.upper(): key for key in row}
-        candidates = [key for key in upper if all(token in key for token in include) and not any(ex in key for ex in exclude)]
-        if not candidates:
-            return None
-        return upper[candidates[0]]
+        upper = {k.upper(): k for k in row}
+        candidates = [k for k in upper if all(t in k for t in include) and not any(x in k for x in exclude)]
+        return upper[candidates[0]] if candidates else None
 
     def _choose_field_strict(self, row: Dict[str, Any], include: Sequence[str], exclude: Sequence[str] = ()) -> str:
-        field = self._choose_field(row, include, exclude)
-        if field is None:
-            raise KeyError(f'Could not find field matching {include} in row keys')
-        return field
+        f = self._choose_field(row, include, exclude)
+        if f is None:
+            raise KeyError(f'No field matching {include} in row keys')
+        return f
 
     def _choose_field_from_patterns(self, row: Dict[str, Any], patterns: Sequence[Sequence[str]], exclude: Sequence[str] = ()) -> str:
-        for pattern in patterns:
+        for p in patterns:
             try:
-                return self._choose_field_strict(row, pattern, exclude)
+                return self._choose_field_strict(row, p, exclude)
             except KeyError:
                 continue
-        raise KeyError(f'Could not find any field matching patterns {patterns} in row keys')
+        raise KeyError(f'No field matching any of {patterns}')
 
-    def _field_candidates_provider_summary(self, row: Dict[str, Any]) -> Dict[str, str]:
-        result = {
-            'provider_id': self._choose_field_strict(row, ['PRVDR', 'ID']),
-            'provider_name': self._choose_field_strict(row, ['PRVDR', 'NAME']),
-            'state': self._choose_field_strict(row, ['STATE']),
-            'summary_category': self._choose_field_strict(row, ['SMRY', 'CTGRY']),
-            'total_episodes': self._choose_field_strict(row, ['TOT', 'EPSD']),
-            'lupa_episodes': self._choose_field_strict(row, ['LUPA', 'EPSDS']),
-            'provider_total_payment': self._choose_field_strict(row, ['TOT', 'MDCR', 'PYMT']),
-        }
-        return result
-
-    def _field_candidates_group(self, row: Dict[str, Any]) -> Dict[str, str | None]:
+    def _provider_summary_fields(self, sample: Dict[str, Any]) -> Dict[str, str]:
         return {
-            'group_code': self._choose_field_from_patterns(row, [['GRPNG'], ['SRVC', 'CTGRY'], ['SMRY', 'CTGRY'], ['GRPNG', 'CODE']]),
-            'group_description': self._choose_field_from_patterns(row, [['GRPNG', 'DESC'], ['SRVC', 'CTGRY'], ['SMRY', 'CTGRY']]),
-            'group_episode_count': self._choose_field_from_patterns(row, [['TOT', 'EPSD'], ['TOT', 'EPSDS'], ['TOT', 'EPSD'], ['TOT', 'STAY']], exclude=['LUPA']),
-            'group_avg_payment': self._choose_field_from_patterns(row, [['AVG', 'PYMT'], ['TOT', 'MDCR', 'PYMT'], ['TOT', 'MDCR', 'STDZD', 'PYMT']]),
-            'state': self._choose_field(row, ['STATE']),
-            'provider_id': self._choose_field(row, ['PRVDR', 'ID']),
-            'provider_name': self._choose_field(row, ['PRVDR', 'NAME']),
+            'provider_id':       self._choose_field_strict(sample, ['PRVDR', 'ID']),
+            'provider_name':     self._choose_field_strict(sample, ['PRVDR', 'NAME']),
+            'state':             self._choose_field_strict(sample, ['STATE']),
+            'summary_category':  self._choose_field_strict(sample, ['SMRY', 'CTGRY']),
+            'total_episodes':    self._choose_field_strict(sample, ['TOT', 'EPSD']),
+            'lupa_episodes':     self._choose_field_strict(sample, ['LUPA', 'EPSDS']),
+            'total_payment':     self._choose_field_strict(sample, ['TOT', 'MDCR', 'PYMT']),
         }
+
+    def _group_fields(self, sample: Dict[str, Any]) -> Dict[str, str | None]:
+        return {
+            'group_code':    self._choose_field_from_patterns(sample, [['GRPNG'], ['SRVC', 'CTGRY'], ['SMRY', 'CTGRY']]),
+            'group_desc':    self._choose_field_from_patterns(sample, [['GRPNG', 'DESC'], ['SRVC', 'CTGRY'], ['SMRY', 'CTGRY']]),
+            'episode_count': self._choose_field_from_patterns(sample, [['TOT', 'EPSD'], ['TOT', 'STAY']], exclude=['LUPA']),
+            'avg_payment':   self._choose_field_from_patterns(sample, [['AVG', 'PYMT'], ['TOT', 'MDCR', 'PYMT']]),
+            'state':         self._choose_field(sample, ['STATE']),
+            'provider_id':   self._choose_field(sample, ['PRVDR', 'ID']),
+        }
+
+    # ------------------------------------------------------------------
+    # Full-dataset fetch + cache (API ignores all filter params)
+    # ------------------------------------------------------------------
+
+    def _full_dataset_cache_path(self, label: str) -> Path:
+        return self.snapshot_path.parent / f'cms_{label}_full.json'
+
+    def _fetch_full_dataset(self, api_url: str, cache_label: str) -> List[Dict[str, Any]]:
+        cache = self._full_dataset_cache_path(cache_label)
+        if cache.exists():
+            with cache.open('r', encoding='utf-8') as f:
+                return json.load(f)
+        resp = self._client.get(api_url)
+        resp.raise_for_status()
+        rows = resp.json()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with cache.open('w', encoding='utf-8') as f:
+            json.dump(rows, f)
+        return rows
+
+    def _get_provider_summary_rows(self) -> List[Dict[str, Any]]:
+        if self._provider_summary_rows is None:
+            record = self._find_dataset_record(settings.provider_summary_title)
+            api_url = self._get_api_url(record)
+            self._provider_summary_rows = self._fetch_full_dataset(api_url, 'provider_summary')
+        return self._provider_summary_rows
+
+    # ------------------------------------------------------------------
+    # National case-mix groups (used as proxy for all agencies — the API
+    # cannot filter the service dataset by provider either)
+    # ------------------------------------------------------------------
+
+    def _get_national_cmgs(self) -> List[CaseMixGroupSnapshot]:
+        if self._national_cmgs is not None:
+            return self._national_cmgs
+        cache = self.snapshot_path.parent / 'cms_national_cmg.json'
+        if cache.exists():
+            with cache.open('r', encoding='utf-8') as f:
+                self._national_cmgs = [CaseMixGroupSnapshot(**g) for g in json.load(f)]
+            return self._national_cmgs
+
+        grp_record = self._find_dataset_record(settings.provider_service_title)
+        grp_api = self._get_api_url(grp_record)
+        rows = self._fetch_full_dataset(grp_api, 'provider_service')
+        if not rows:
+            self._national_cmgs = []
+            return self._national_cmgs
+
+        gf = self._group_fields(rows[0])
+        seen: set[str] = set()
+        groups: List[CaseMixGroupSnapshot] = []
+        for row in rows:
+            code = str(row.get(gf['group_code'], '') or '').strip()
+            if not code or code in seen or code in ('NATIONAL TOTAL', 'STATE TOTAL'):
+                continue
+            seen.add(code)
+            groups.append(CaseMixGroupSnapshot(
+                code=code,
+                description=str(row.get(gf['group_desc'], '') or ''),
+                avg_full_payment=self._safe_float(row.get(gf['avg_payment'])),
+                episode_count=self._safe_int(row.get(gf['episode_count'])),
+            ))
+
+        groups.sort(key=lambda g: g.episode_count, reverse=True)
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        with cache.open('w', encoding='utf-8') as f:
+            json.dump([g.__dict__ for g in groups], f)
+        self._national_cmgs = groups
+        return groups
+
+    # ------------------------------------------------------------------
+    # Per-snapshot cache (one file per agency)
+    # ------------------------------------------------------------------
+
+    def _cache_path(self, selector: str) -> Path:
+        safe = re.sub(r'[^a-zA-Z0-9]', '_', selector).strip('_')
+        return self.snapshot_path.parent / f'cms_{safe}.json'
+
+    def _load_cached_snapshot(self, selector: str) -> Optional[Dict[str, Any]]:
+        path = self._cache_path(selector)
+        if path.exists():
+            with path.open('r', encoding='utf-8') as f:
+                data = json.load(f)
+            if data.get('provider_selector') and isinstance(data.get('case_mix_groups'), list):
+                return data
+        # Fall back to legacy single-file cache
+        if self.snapshot_path.exists():
+            with self.snapshot_path.open('r', encoding='utf-8') as f:
+                data = json.load(f)
+            if data.get('provider_selector') == selector and isinstance(data.get('case_mix_groups'), list):
+                return data
+        return None
+
+    def _save_snapshot(self, selector: str, payload: Dict[str, Any]) -> None:
+        path = self._cache_path(selector)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open('w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=2)
+
+    # ------------------------------------------------------------------
+    # Safe type coercions
+    # ------------------------------------------------------------------
+
+    def _safe_int(self, value: Any) -> int:
+        try:
+            return int(float(value)) if value not in (None, '') else 0
+        except (ValueError, TypeError):
+            return 0
+
+    def _safe_float(self, value: Any) -> float:
+        try:
+            return float(value) if value not in (None, '') else 0.0
+        except (ValueError, TypeError):
+            return 0.0
+
+    # ------------------------------------------------------------------
+    # Snapshot builder from a provider summary row
+    # ------------------------------------------------------------------
+
+    def _snapshot_from_row(
+        self,
+        row: Dict[str, Any],
+        fields: Dict[str, str],
+        selector: str,
+        cmgs: List[CaseMixGroupSnapshot],
+    ) -> AgencySnapshot:
+        total_episodes = self._safe_int(row.get(fields['total_episodes']))
+        lupa_episodes  = self._safe_int(row.get(fields['lupa_episodes']))
+        total_payment  = self._safe_float(row.get(fields['total_payment']))
+        avg_payment    = total_payment / total_episodes if total_episodes else 0.0
+        return AgencySnapshot(
+            provider_selector=selector,
+            total_episodes=total_episodes,
+            lupa_episodes=lupa_episodes,
+            lupa_rate=lupa_episodes / max(1, total_episodes),
+            avg_payment=avg_payment,
+            case_mix_groups=cmgs,
+            snapshot_time=str(row.get('YEAR', '') or ''),
+            provider_name=str(row.get(fields['provider_name'], '') or '').title(),
+            ccn=str(row.get(fields['provider_id'], '') or ''),
+            state=str(row.get(fields['state'], '') or ''),
+        )
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
+
+    def fetch_snapshot(self, provider_selector: str) -> AgencySnapshot:
+        cached = self._load_cached_snapshot(provider_selector)
+        if cached:
+            cached['case_mix_groups'] = [CaseMixGroupSnapshot(**g) for g in cached['case_mix_groups']]
+            return AgencySnapshot(**{k: v for k, v in cached.items() if k in AgencySnapshot.__dataclass_fields__})
+
+        all_rows = self._get_provider_summary_rows()
+        fields   = self._provider_summary_fields(all_rows[0])
+        sel      = self._parse_selector(provider_selector)
+
+        if sel['kind'] == 'CCN':
+            matches = [r for r in all_rows
+                       if r.get(fields['provider_id']) == sel['value']
+                       and r.get(fields['summary_category']) == _CATEGORY_PROVIDER]
+        elif sel['kind'] == 'NAME':
+            matches = [r for r in all_rows if r.get(fields['provider_name']) == sel['value']]
+        elif sel['kind'] == 'STATE':
+            val = sel['value'].upper()
+            if val == 'NATIONAL TOTAL':
+                matches = [r for r in all_rows if r.get(fields['summary_category']) == _CATEGORY_NATION]
+            else:
+                matches = [r for r in all_rows
+                           if r.get(fields['summary_category']) == _CATEGORY_STATE
+                           and str(r.get(fields['state'], '') or '').upper() == val]
+        else:
+            raise ValueError(f'Unsupported selector kind: {sel["kind"]}')
+
+        if not matches:
+            raise ValueError(f'No CMS data found for selector: {provider_selector}')
+
+        cmgs     = self._get_national_cmgs()
+        snapshot = self._snapshot_from_row(matches[0], fields, provider_selector, cmgs)
+        serialized = snapshot.__dict__.copy()
+        serialized['case_mix_groups'] = [g.__dict__ for g in snapshot.case_mix_groups]
+        self._save_snapshot(provider_selector, serialized)
+        return snapshot
+
+    def fetch_top_agencies(self, n: int = 5) -> List[AgencySnapshot]:
+        all_rows = self._get_provider_summary_rows()
+        fields   = self._provider_summary_fields(all_rows[0])
+
+        providers = [
+            r for r in all_rows
+            if r.get(fields['summary_category']) == _CATEGORY_PROVIDER
+            and str(r.get(fields['provider_id'], '') or '').strip().isdigit()
+        ]
+        providers.sort(key=lambda r: self._safe_int(r.get(fields['total_episodes'])), reverse=True)
+
+        cmgs = self._get_national_cmgs()
+        snapshots: List[AgencySnapshot] = []
+        for row in providers[:n]:
+            ccn      = str(row.get(fields['provider_id'], '') or '').strip()
+            selector = f'CCN:{ccn}'
+            cached   = self._load_cached_snapshot(selector)
+            if cached:
+                cached['case_mix_groups'] = [CaseMixGroupSnapshot(**g) for g in cached['case_mix_groups']]
+                snapshots.append(AgencySnapshot(**{k: v for k, v in cached.items() if k in AgencySnapshot.__dataclass_fields__}))
+                continue
+            snap = self._snapshot_from_row(row, fields, selector, cmgs)
+            serialized = snap.__dict__.copy()
+            serialized['case_mix_groups'] = [g.__dict__ for g in snap.case_mix_groups]
+            self._save_snapshot(selector, serialized)
+            snapshots.append(snap)
+
+        return snapshots
 
     def _parse_selector(self, selector: str) -> Dict[str, str]:
         if ':' in selector:
             kind, value = selector.split(':', 1)
             return {'kind': kind.strip().upper(), 'value': value.strip()}
         return {'kind': 'NAME', 'value': selector.strip()}
-
-    def _query_rows(self, api_url: str, filters: Dict[str, str], limit: int = 5000) -> List[Dict[str, Any]]:
-        params = {'$limit': limit}
-        params.update(filters)
-        resp = self._client.get(api_url, params=params)
-        resp.raise_for_status()
-        return resp.json()
-
-    def _safe_int(self, value: Any) -> int:
-        if value is None or value == '':
-            return 0
-        return int(float(value))
-
-    def _safe_float(self, value: Any) -> float:
-        if value is None or value == '':
-            return 0.0
-        return float(value)
-
-    def _load_cached_snapshot(self) -> Optional[Dict[str, Any]]:
-        if not self.snapshot_path.exists():
-            return None
-        with self.snapshot_path.open('r', encoding='utf-8') as handle:
-            data = json.load(handle)
-        if data.get('provider_selector') and isinstance(data.get('case_mix_groups'), list):
-            return data
-        return None
-
-    def _save_snapshot(self, payload: Dict[str, Any]) -> None:
-        self.snapshot_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.snapshot_path.open('w', encoding='utf-8') as handle:
-            json.dump(payload, handle, indent=2)
-
-    def fetch_snapshot(self, provider_selector: str) -> AgencySnapshot:
-        cached = self._load_cached_snapshot()
-        if cached and cached.get('provider_selector') == provider_selector:
-            cached['case_mix_groups'] = [CaseMixGroupSnapshot(**group) for group in cached.get('case_mix_groups', [])]
-            return AgencySnapshot(**cached)
-
-        provider_summary_record = self._find_dataset_record(settings.provider_summary_title)
-        provider_summary_api = self._get_api_url(provider_summary_record)
-        provider_sample = self._get_sample_row(provider_summary_api)
-        fields = self._field_candidates_provider_summary(provider_sample)
-
-        selector = self._parse_selector(provider_selector)
-        filters: Dict[str, str] = {'SMRY_CTGRY': 'PRVDR'}
-        if selector['kind'] == 'CCN':
-            filters[fields['provider_id']] = selector['value']
-        elif selector['kind'] == 'NAME':
-            filters[fields['provider_name']] = selector['value']
-        elif selector['kind'] == 'STATE':
-            filters[fields['state']] = selector['value']
-            filters['SMRY_CTGRY'] = 'STATE'
-        else:
-            raise ValueError(f'Unsupported selector type: {selector["kind"]}')
-
-        rows = self._query_rows(provider_summary_api, filters, limit=1)
-        if not rows:
-            if selector['kind'] == 'STATE':
-                raise ValueError(f'No state-level data found for {selector["value"]}')
-            raise ValueError(f'No provider summary found for selector {provider_selector}')
-        provider_row = rows[0]
-
-        grp_record = self._find_dataset_record(settings.provider_service_title)
-        grp_api = self._get_api_url(grp_record)
-        group_sample = self._get_sample_row(grp_api)
-        group_fields = self._field_candidates_group(group_sample)
-
-        group_filters: Dict[str, str] = {}
-        if selector['kind'] == 'CCN':
-            if not group_fields['provider_id']:
-                raise KeyError('Could not find provider ID field in group dataset')
-            group_filters[group_fields['provider_id']] = selector['value']
-        elif selector['kind'] == 'NAME':
-            if not group_fields['provider_name']:
-                raise KeyError('Could not find provider name field in group dataset')
-            group_filters[group_fields['provider_name']] = selector['value']
-        elif selector['kind'] == 'STATE':
-            if group_fields['state']:
-                group_filters[group_fields['state']] = selector['value']
-            elif 'STATE' in group_sample:
-                group_filters['STATE'] = selector['value']
-        group_rows = self._query_rows(grp_api, group_filters, limit=1000)
-        case_mix_groups = []
-        for row in group_rows:
-            try:
-                code = row.get(group_fields['group_code'], '')
-                if not code:
-                    continue
-                description = row.get(group_fields['group_description'], '')
-                avg_payment = self._safe_float(row.get(group_fields['group_avg_payment']))
-                episode_count = self._safe_int(row.get(group_fields['group_episode_count']))
-                case_mix_groups.append(CaseMixGroupSnapshot(
-                    code=code,
-                    description=description,
-                    avg_full_payment=avg_payment,
-                    episode_count=episode_count,
-                ))
-            except KeyError:
-                continue
-
-        case_mix_groups.sort(key=lambda item: item.episode_count, reverse=True)
-        avg_payment = self._safe_float(provider_row.get(fields.get('avg_payment', ''), None))
-        if avg_payment <= 0.0:
-            total_payment = self._safe_float(provider_row.get(fields['provider_total_payment']))
-            total_episodes = self._safe_int(provider_row.get(fields['total_episodes']))
-            avg_payment = total_payment / total_episodes if total_episodes else 0.0
-
-        snapshot = AgencySnapshot(
-            provider_selector=provider_selector,
-            total_episodes=self._safe_int(provider_row.get(fields['total_episodes'])),
-            lupa_episodes=self._safe_int(provider_row.get(fields['lupa_episodes'])),
-            lupa_rate=(self._safe_int(provider_row.get(fields['lupa_episodes'])) / max(1, self._safe_int(provider_row.get(fields['total_episodes'])))),
-            avg_payment=avg_payment,
-            case_mix_groups=case_mix_groups,
-            snapshot_time=provider_row.get('YEAR', '') or '',
-        )
-        serialized = snapshot.__dict__.copy()
-        serialized['case_mix_groups'] = [group.__dict__ for group in snapshot.case_mix_groups]
-        self._save_snapshot(serialized)
-        return snapshot

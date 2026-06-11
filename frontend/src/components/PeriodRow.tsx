@@ -13,11 +13,14 @@ import { FlagRow } from './FlagRow'
 
 interface Props {
   period: Period
+  onAllResolved: (periodId: number) => void
+  onAnyFlagUpdated?: () => void
 }
 
-export function PeriodRow({ period }: Props) {
+export function PeriodRow({ period, onAllResolved, onAnyFlagUpdated }: Props) {
   const [expanded, setExpanded] = useState(false)
   const [drafting, setDrafting] = useState(false)
+  const [flags, setFlags] = useState(period.risk_flags)
   const [draftMap, setDraftMap] = useState<Record<string, string>>(() => {
     const m: Record<string, string> = {}
     period.risk_flags.forEach((f) => {
@@ -26,6 +29,15 @@ export function PeriodRow({ period }: Props) {
     return m
   })
   const [draftError, setDraftError] = useState<string | null>(null)
+
+  const handleFlagUpdate = (updated: import('../api').RiskFlag) => {
+    const next = flags.map((f) => (f.id === updated.id ? updated : f))
+    setFlags(next)
+    onAnyFlagUpdated?.()
+    if (next.every((f) => f.status === 'resolved')) {
+      onAllResolved(period.id)
+    }
+  }
 
   const handleDraft = async () => {
     if (drafting) return
@@ -45,7 +57,7 @@ export function PeriodRow({ period }: Props) {
     }
   }
 
-  const topFlag = period.risk_flags[0]
+  const topFlag = flags[0]
   const topDays = topFlag?.days_remaining ?? null
   const topSev = topSeverity(period.risk_flags)
   const railColor = SEVERITY_RAIL[topSev] ?? SEVERITY_RAIL.low
@@ -64,9 +76,14 @@ export function PeriodRow({ period }: Props) {
         {/* Severity status rail — 4px spine, full row height, colored by top flag */}
         <td className={`w-1 p-0 ${railColor}`} />
 
-        {/* Patient ID */}
-        <td className="px-4 py-3.5 text-sm font-mono font-medium text-stone-900">
-          {period.patient_id}
+        {/* Patient ID + agency */}
+        <td className="px-4 py-3.5">
+          <span className="block text-sm font-mono font-medium text-stone-900">
+            {period.patient_id}
+          </span>
+          <span className="block text-[10px] text-stone-400 truncate max-w-[140px]">
+            {period.agency_name}
+          </span>
         </td>
 
         {/* CMG code */}
@@ -85,9 +102,9 @@ export function PeriodRow({ period }: Props) {
             />
             <span className="truncate">{topFlag?.type ?? '—'}</span>
           </div>
-          {period.risk_flags.length > 1 && (
+          {flags.length > 1 && (
             <span className="text-xs text-stone-400 ml-4">
-              +{period.risk_flags.length - 1} more
+              +{flags.length - 1} more
             </span>
           )}
         </td>
@@ -139,13 +156,14 @@ export function PeriodRow({ period }: Props) {
                 </p>
               )}
               <div>
-                {period.risk_flags.map((flag) => (
+                {flags.map((flag) => (
                   <FlagRow
                     key={flag.id}
                     flag={flag}
                     draftText={draftMap[flag.type] ?? null}
                     drafting={drafting}
                     onDraft={handleDraft}
+                    onFlagUpdate={handleFlagUpdate}
                   />
                 ))}
               </div>

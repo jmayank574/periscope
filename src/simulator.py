@@ -62,7 +62,9 @@ def generate_open_periods(snapshot: Dict[str, Any], count: int | None = None) ->
     total_episodes = sum(group['episode_count'] for group in normalized)
     weights = [max(1, group['episode_count']) for group in normalized]
 
-    rng = Random(settings.random_seed)
+    selector = snapshot.get('provider_selector', '')
+    agency_seed = sum(ord(c) * (i + 1) for i, c in enumerate(selector)) % (2 ** 16)
+    rng = Random(settings.random_seed ^ agency_seed)
     schedule = []
 
     # Independent pools — overlaps now happen by chance, not by construction.
