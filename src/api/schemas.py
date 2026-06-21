@@ -49,6 +49,8 @@ class PeriodSummary(BaseModel):
     visits_completed: int
     visits_scheduled_remaining: int
     visits_needed_for_lupa: int | None
+    patient_name: str | None = None
+    primary_dx: str | None = None
     total_dollars_at_risk: float
     risk_flags: list[RiskFlagResponse]
 

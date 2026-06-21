@@ -76,12 +76,17 @@ export function PeriodRow({ period, onAllResolved, onAnyFlagUpdated }: Props) {
         {/* Severity status rail — 4px spine, full row height, colored by top flag */}
         <td className={`w-1 p-0 ${railColor}`} />
 
-        {/* Patient ID + agency */}
+        {/* Patient name / ID + diagnosis + agency */}
         <td className="px-4 py-3.5">
-          <span className="block text-sm font-mono font-medium text-stone-900">
-            {period.patient_id}
+          <span className="block text-sm font-medium text-stone-900">
+            {period.patient_name ?? period.patient_id}
           </span>
-          <span className="block text-[10px] text-stone-400 truncate max-w-[140px]">
+          {period.primary_dx && (
+            <span className="block text-[10px] text-indigo-600 truncate max-w-[160px]" title={period.primary_dx}>
+              {period.primary_dx}
+            </span>
+          )}
+          <span className="block text-[10px] text-stone-400 truncate max-w-[160px]">
             {period.agency_name}
           </span>
         </td>

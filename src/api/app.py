@@ -89,6 +89,8 @@ def _period_summary(p: Period) -> PeriodSummary:
         visits_completed=p.visits_completed,
         visits_scheduled_remaining=p.visits_scheduled_remaining,
         visits_needed_for_lupa=_lupa_visits_needed(p),
+        patient_name=p.patient_name,
+        primary_dx=p.primary_dx,
         total_dollars_at_risk=sum(float(f.dollars_at_risk) for f in p.risk_flags),
         risk_flags=[_flag_schema(f) for f in p.risk_flags],
     )

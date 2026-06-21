@@ -60,7 +60,9 @@ class Period(Base):
     __tablename__ = 'period'
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    patient_id: Mapped[str] = mapped_column(String(64), nullable=False)
+    patient_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    patient_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    primary_dx: Mapped[str | None] = mapped_column(String(256), nullable=True)
     agency_id: Mapped[int] = mapped_column(ForeignKey('agency.id'), nullable=False)
     case_mix_group_id: Mapped[int] = mapped_column(ForeignKey('case_mix_group.id'), nullable=False)
     start_of_care: Mapped[Date] = mapped_column(Date, nullable=False)

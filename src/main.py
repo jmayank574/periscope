@@ -7,6 +7,8 @@ from sqlalchemy.orm import sessionmaker
 
 from .config import settings
 from .cms_client import CMSClient
+from .fhir_generator import generate_fhir_dataset
+from .fhir_ingestion import load_fhir_dir
 from .models import Agency, CaseMixGroup, Period, RiskFlag, Base, PayerType, PeriodStatus
 from .risk_engine import score_period
 from .simulator import generate_open_periods, _normalize_group_snapshot
@@ -38,6 +40,12 @@ def build_engine():
         ))
         conn.execute(text(
             "ALTER TABLE risk_flag ADD COLUMN IF NOT EXISTS resolution_note TEXT"
+        ))
+        conn.execute(text(
+            "ALTER TABLE period ADD COLUMN IF NOT EXISTS patient_name VARCHAR(128)"
+        ))
+        conn.execute(text(
+            "ALTER TABLE period ADD COLUMN IF NOT EXISTS primary_dx VARCHAR(256)"
         ))
         conn.commit()
     return engine
@@ -106,6 +114,8 @@ def persist_snapshot(engine, snapshot: dict, periods: list[dict], _risk_summary:
         for period in periods:
             record = Period(
                 patient_id=period['patient_id'],
+                patient_name=period.get('patient_name'),
+                primary_dx=period.get('primary_dx'),
                 agency_id=agency.id,
                 case_mix_group_id=group_map[period['case_mix_group_code']].id,
                 start_of_care=period['start_of_care'],
@@ -230,6 +240,90 @@ def _seed_one(engine, client: CMSClient, selector: str, periods_override: int | 
           f"{len(periods)} periods, {flagged} flagged, ${total_risk:,.0f} at risk")
 
 
+def _seed_fhir_patients(engine, n_patients: int = 20) -> None:
+    """Generate FHIR patient bundles and seed them into existing agencies."""
+    from pathlib import Path
+    from random import Random
+
+    fhir_dir = Path('data/fhir_patients')
+    print(f'Generating {n_patients} FHIR patient bundles...')
+    generate_fhir_dataset(n_patients=n_patients, output_dir=fhir_dir, seed=settings.random_seed)
+
+    print('Parsing FHIR bundles...')
+    period_dicts = load_fhir_dir(fhir_dir)
+    if not period_dicts:
+        print('No valid FHIR bundles found.')
+        return
+
+    SessionLocal = sessionmaker(bind=engine, future=True)
+    rng = Random(settings.random_seed)
+
+    with SessionLocal() as session:
+        agencies = session.query(Agency).all()
+        if not agencies:
+            print('No agencies in DB — run --top 5 first to seed agencies.')
+            return
+
+        for period in period_dicts:
+            agency = rng.choice(agencies)
+            cmgs   = [c for c in session.query(CaseMixGroup)
+                      .filter(CaseMixGroup.agency_id == agency.id).all()]
+            if not cmgs:
+                continue
+            cmg = rng.choice(cmgs)
+
+            record = Period(
+                patient_id=period['patient_id'],
+                patient_name=period.get('patient_name'),
+                primary_dx=period.get('primary_dx'),
+                agency_id=agency.id,
+                case_mix_group_id=cmg.id,
+                start_of_care=period['start_of_care'],
+                period_start=period['period_start'],
+                period_end=period['period_end'],
+                visits_completed=period['visits_completed'],
+                visits_scheduled_remaining=period['visits_scheduled_remaining'],
+                payer_type=PayerType(period['payer_type']),
+                noa_filed_date=period['noa_filed_date'],
+                face_to_face_documented=period['face_to_face_documented'],
+                plan_of_care_signed=period['plan_of_care_signed'],
+                authorization_on_file=period['authorization_on_file'],
+                status=PeriodStatus.OPEN,
+            )
+            group_dict = {
+                'lupa_threshold': cmg.lupa_threshold,
+                'avg_full_payment': float(cmg.avg_full_payment),
+                'avg_per_visit_rate': float(cmg.avg_per_visit_rate),
+            }
+            period_plain = {
+                'patient_id': period['patient_id'],
+                'case_mix_group_code': cmg.code,
+                'start_of_care': period['start_of_care'],
+                'period_start': period['period_start'],
+                'period_end': period['period_end'],
+                'visits_completed': period['visits_completed'],
+                'visits_scheduled_remaining': period['visits_scheduled_remaining'],
+                'payer_type': period['payer_type'],
+                'noa_filed_date': period['noa_filed_date'],
+                'face_to_face_documented': period['face_to_face_documented'],
+                'plan_of_care_signed': period['plan_of_care_signed'],
+                'authorization_on_file': period['authorization_on_file'],
+            }
+            for flag in score_period(period_plain, group_dict):
+                record.risk_flags.append(RiskFlag(
+                    type=flag.type,
+                    dollars_at_risk=flag.dollars_at_risk,
+                    severity=flag.severity,
+                    days_remaining=flag.days_remaining,
+                    recommended_action=flag.recommended_action,
+                ))
+            session.add(record)
+
+        session.commit()
+    flagged = sum(1 for p in period_dicts if p.get('risk_flags') is not None)
+    print(f'Seeded {len(period_dicts)} FHIR patients across {len(agencies)} agencies.')
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description='Periscope Phase 1 revenue-at-risk CLI')
     parser.add_argument('--agency-ccn', dest='agency_ccn')
@@ -239,10 +333,16 @@ def main() -> None:
     parser.add_argument('--top', dest='top', type=int, default=0,
                         help='Seed the top N agencies by Medicare episode volume')
     parser.add_argument('--periods-per-agency', dest='periods_per_agency', type=int, default=None)
+    parser.add_argument('--fhir', dest='fhir', type=int, default=0,
+                        help='Generate N FHIR patients and seed them into existing agencies')
     args = parser.parse_args()
 
     client = CMSClient()
     engine = build_engine()
+
+    if args.fhir:
+        _seed_fhir_patients(engine, n_patients=args.fhir)
+        return
 
     if args.top:
         print(f"Fetching top {args.top} agencies from CMS...")

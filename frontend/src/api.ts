@@ -53,6 +53,8 @@ export interface Agency {
 export interface Period {
   id: number
   patient_id: string
+  patient_name: string | null
+  primary_dx: string | null
   agency_id: number
   agency_name: string
   case_mix_group_code: string
